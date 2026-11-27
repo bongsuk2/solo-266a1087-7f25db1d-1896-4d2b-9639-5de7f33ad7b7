@@ -54,9 +54,42 @@ class ProgressResponse(BaseModel):
     latest_commit: int
     replayed_commit: int | None = None
     lag: int | None = None
+    min_span: float | None = None
+    span_rule_enabled: bool | None = None
 
 
 class HealthResponse(BaseModel):
     status: str
     role: str
     detail: dict[str, Any] | None = None
+
+
+class SpanRuleEnableRequest(BaseModel):
+    """启用新的最小量程规则的规范请求体（接口同时兼容多种别名字段）。"""
+
+    min_span: float = Field(..., gt=0)
+
+    @field_validator("min_span")
+    @classmethod
+    def _finite(cls, value: float) -> float:
+        import math
+
+        if not math.isfinite(value):
+            raise ValueError("min_span 必须是有限数")
+        return value
+
+
+class SpanViolation(BaseModel):
+    device_id: str
+    reason: str | None = None
+    code: str | None = None
+    lower_limit: float | None = None
+    upper_limit: float | None = None
+
+
+class SpanRuleResponse(BaseModel):
+    enabled: bool
+    min_span: float | None = None
+    active_min_span: float | None = None
+    device_ids: list[str] = Field(default_factory=list)
+    violations: list[dict[str, Any]] = Field(default_factory=list)

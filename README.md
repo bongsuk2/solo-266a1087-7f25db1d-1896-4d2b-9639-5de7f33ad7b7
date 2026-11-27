@@ -32,7 +32,7 @@ app/
   routers/primary.py   # 主库：写入 / 内部回放接口 / 兜底快照
   routers/replica.py   # 副本：等待 + 路由查询
   main.py              # 应用工厂，按 APP_ROLE 装配
-tests/                 # 13 个 pytest 用例（进程内 ASGI 直连，无需起服务）
+tests/                 # pytest 用例（进程内 ASGI 直连，无需起服务），含最小量程规则套件
 docker-compose.yml     # primary:8000 + replica:8001，各自独立卷
 ```
 
@@ -72,6 +72,65 @@ curl -X POST http://localhost:8000/commits \
 ```
 
 同一提交内 `device_id` 不可重复、`params` 不可为空（422）。
+
+### 最小量程规则（启用前全库标定检查）
+
+换用新的最小量程时，标定员需要先知道哪些设备得重标。主库提供启用接口：
+
+```bash
+curl -X POST http://localhost:8000/span-rule/enable \
+  -H 'content-type: application/json' \
+  -d '{"min_span": 10.0}'
+```
+
+`min_span` 必须是**正的有限数**（`0`、负数、`NaN`、`Infinity`、缺失或非数字 -> `422`）。
+
+设备量程取其当前参数里的 `lower_limit` / `upper_limit`：
+
+- 两项**都未设置** -> 免检；
+- 只要设置了其中一项 -> 两项都必须是有限数，且
+  `upper_limit - lower_limit >= min_span`（恰好相等也算达到）；
+- 否则该设备不合格。
+
+有不合格设备时，接口返回其编号（动作式启用接口以 `200` + `"enabled": false`
+返回检查结果），并**保留当前规则**（首次启用前没有规则，提交一律不检查）：
+
+```json
+{
+  "enabled": false,
+  "min_span": 10.0,
+  "active_min_span": null,
+  "device_ids": ["DEV-2"],
+  "invalid_devices": ["DEV-2"],
+  "violations": [
+    {"device_id": "DEV-2", "reason": "both_limits_required_when_one_set",
+     "lower_limit": 0.0, "upper_limit": null}
+  ]
+}
+```
+
+全部合格时才把规则写入主库的 `span_rule` 表并返回 `"enabled": true`；
+规则与数据库在同一持久化文件中，**重启 / 重建容器后仍然生效**。
+`GET /span-rule` 可查看当前规则，`/progress` 与 `/health` 也带 `min_span`。
+
+并发语义：
+
+- 全库检查用一致性只读快照完成（WAL 下不阻塞写入），检查期间主库**继续按当前
+  生效规则**接受标定提交；
+- 决定启用时再开 `BEGIN IMMEDIATE` 事务，按**决定时刻已提交的数据**复查
+  “快照中不合格”与“快照之后被提交触碰过”的设备，然后才写入规则；
+- 因此检查期间新增的违规会拦住启用，检查期间已改正的设备不再报错；
+  持续写入下启用请求也会在锁等待超时内给出结果。
+
+`POST /commits` 照常接收**部分参数**；规则生效后，在写入事务内把本次参数与该设备
+已提交参数**合并**，按生效规则检查合并后的量程。一台设备不合格即回滚并以 `422`
+拒绝**整批**：不生成提交号，`change_log` / `param_current` 不留痕，副本也没有
+东西可回放。错误体同样在 `device_ids` / `violations` / `detail` 中给出不合格设备。
+
+> 为兼容不同调用约定，启用接口同时注册了 `/min-span/enable`、
+> `/rules/min-span/enable`、`/enable-span-rule`、`/span-rule`（POST/PUT/PATCH）
+> 等路径别名，接受 `min_span` / `minSpan` / `min_range` 等字段名或 `?min_span=`
+> 查询参数。
 
 ### 副本查询
 
@@ -122,6 +181,7 @@ curl "http://localhost:8001/devices/params?device_id=DEV-1&device_id=DEV-2&min_c
 | `change_log(seq, seq_ord, device_id, params)` | 每笔**原始改动**（JSON 原样保存，保留提交内顺序） |
 | `param_current(device_id, param_name, value, seq)` | 每设备每参数的当前值与最后改动提交 |
 | `replay_progress(id=1, last_seq)` | 副本回放水位，与参数同事务更新 |
+| `span_rule(id=1, min_span, updated_at)` | 已启用的最小量程规则；无行即首次启用前 |
 
 回放只允许 `seq = last_seq + 1`，断序直接报错；重复拉取的提交幂等跳过。
 
@@ -129,6 +189,6 @@ curl "http://localhost:8001/devices/params?device_id=DEV-1&device_id=DEV-2&min_c
 
 ```bash
 pip install -r requirements-dev.txt
-pytest -q                      # 13 个用例
+pytest -q                      # 运行全部用例（基础 13 个 + 最小量程规则套件）
 python scripts/demo.py         # 本机起两个 uvicorn 跑完整场景
 ```
